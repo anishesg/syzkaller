@@ -293,8 +293,8 @@ func main() {
 		SyzkallerDescriptions: cfg.SyzkallerDescriptions,
 		Targets:               updateTargets,
 		MakeTargets:           []string{"manager", "ci"},
-		CheckConfigs: func() error {
-			return checkManagerConfigs(cfg.Managers)
+		CheckConfigs: func(syzkallerDir string) error {
+			return checkManagerConfigs(syzkallerDir, cfg.Managers)
 		},
 	})
 	if err != nil {
@@ -548,20 +548,42 @@ func loadManagerConfig(cfg *Config, mgr *ManagerConfig) error {
 	return nil
 }
 
-// checkManagerConfigs validates that all manager configs are compatible with the current syzkaller
-// revision, in particular that enable_syscalls and disable_syscalls only reference syscalls that
-// exist in the current build. This is run as part of the syzkaller build process so that syscall
-// renames are caught as build errors rather than runtime failures during patch testing.
-func checkManagerConfigs(managers []*ManagerConfig) error {
+// checkManagerConfigs validates that all manager configs are compatible with the new syzkaller
+// revision by shelling out to the newly built syz-config-validate binary. This ensures that
+// validation runs against the new code (with updated syscall definitions), not the old binary.
+func checkManagerConfigs(syzkallerDir string, managers []*ManagerConfig) error {
+	validateBin := filepath.Join(syzkallerDir, "bin", "syz-config-validate")
+	if !osutil.IsExist(validateBin) {
+		log.Logf(0, "syz-config-validate not found at %v, building it", validateBin)
+		cmd := osutil.Command("go", "build", "-o", validateBin, "./tools/syz-config-validate")
+		cmd.Dir = syzkallerDir
+		if _, err := osutil.Run(5*time.Minute, cmd); err != nil {
+			return fmt.Errorf("failed to build syz-config-validate: %w", err)
+		}
+	}
+	var configFiles []string
 	for _, mgr := range managers {
-		cfg := mgr.managercfg
-		if cfg == nil {
+		if mgr.ManagerConfig == nil {
 			continue
 		}
-		if _, err := mgrconfig.ParseEnabledSyscalls(cfg.Target, cfg.EnabledSyscalls,
-			cfg.DisabledSyscalls, mgrconfig.AnyDescriptions); err != nil {
-			return fmt.Errorf("manager %v: %w", cfg.Name, err)
+		tmpFile, err := os.CreateTemp("", "mgr-config-*.json")
+		if err != nil {
+			return fmt.Errorf("failed to create temp config file: %w", err)
 		}
+		defer os.Remove(tmpFile.Name())
+		if _, err := tmpFile.Write(mgr.ManagerConfig); err != nil {
+			tmpFile.Close()
+			return fmt.Errorf("failed to write temp config for manager %v: %w", mgr.Name, err)
+		}
+		tmpFile.Close()
+		configFiles = append(configFiles, tmpFile.Name())
+	}
+	if len(configFiles) == 0 {
+		return nil
+	}
+	cmd := osutil.Command(validateBin, configFiles...)
+	if out, err := osutil.Run(5*time.Minute, cmd); err != nil {
+		return fmt.Errorf("config validation failed: %w\n%s", err, out)
 	}
 	return nil
 }
